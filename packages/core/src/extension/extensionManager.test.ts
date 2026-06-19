@@ -15,6 +15,7 @@ import {
 import { QWEN_DIR } from '../config/storage.js';
 import {
   ExtensionManager,
+  ExtensionScope,
   SettingScope,
   type ExtensionManagerOptions,
   validateName,
@@ -503,6 +504,425 @@ describe('extension tests', () => {
     });
   });
 
+  describe('project-level extensions', () => {
+    let projectExtensionsDir: string;
+
+    beforeEach(() => {
+      projectExtensionsDir = path.join(
+        tempWorkspaceDir,
+        EXTENSIONS_DIRECTORY_NAME,
+      );
+      fs.mkdirSync(projectExtensionsDir, { recursive: true });
+    });
+
+    it('loads project-level extensions and tags them with project scope', async () => {
+      createExtension({
+        extensionsDir: projectExtensionsDir,
+        name: 'proj-ext',
+        version: '1.0.0',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+
+      const projExt = manager
+        .getLoadedExtensions()
+        .find((e) => e.name === 'proj-ext');
+      expect(projExt).toBeDefined();
+      expect(projExt?.scope).toBe(ExtensionScope.Project);
+      expect(projExt?.path).toBe(path.join(projectExtensionsDir, 'proj-ext'));
+    });
+
+    it('tags user-level extensions with user scope', async () => {
+      createExtension({ extensionsDir: userExtensionsDir, name: 'user-ext' });
+
+      const manager = createExtensionManager();
+      await manager.refreshCache();
+
+      expect(manager.getLoadedExtensions()[0].scope).toBe(ExtensionScope.User);
+    });
+
+    it('does not load project-level extensions from an untrusted workspace', async () => {
+      createExtension({
+        extensionsDir: projectExtensionsDir,
+        name: 'proj-ext',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: false });
+      await manager.refreshCache();
+
+      expect(
+        manager.getLoadedExtensions().find((e) => e.name === 'proj-ext'),
+      ).toBeUndefined();
+    });
+
+    it('prefers the user-level extension when a project extension shares its name', async () => {
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'shared',
+        version: '1.0.0',
+      });
+      createExtension({
+        extensionsDir: projectExtensionsDir,
+        name: 'shared',
+        version: '2.0.0',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+
+      const loaded = manager
+        .getLoadedExtensions()
+        .filter((e) => e.name === 'shared');
+      expect(loaded).toHaveLength(1);
+      expect(loaded[0].scope).toBe(ExtensionScope.User);
+      expect(loaded[0].version).toBe('1.0.0');
+    });
+
+    it('installs an extension into the project extensions directory at project scope', async () => {
+      const sourceDir = path.join(tempHomeDir, 'source-ext');
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(sourceDir, EXTENSIONS_CONFIG_FILENAME),
+        JSON.stringify({ name: 'installed-proj', version: '1.0.0' }),
+      );
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+      const extension = await manager.installExtension(
+        { source: sourceDir, type: 'local', originSource: 'QwenCode' },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        ExtensionScope.Project,
+      );
+
+      expect(extension.scope).toBe(ExtensionScope.Project);
+      expect(
+        fs.existsSync(
+          path.join(
+            projectExtensionsDir,
+            'installed-proj',
+            EXTENSIONS_CONFIG_FILENAME,
+          ),
+        ),
+      ).toBe(true);
+      // Must not leak into the user-level extensions directory.
+      expect(
+        fs.existsSync(path.join(userExtensionsDir, 'installed-proj')),
+      ).toBe(false);
+    });
+
+    it('rejects a project-scoped install when the target directory does not exist', async () => {
+      const sourceDir = path.join(tempHomeDir, 'source-ext-2');
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(sourceDir, EXTENSIONS_CONFIG_FILENAME),
+        JSON.stringify({ name: 'whatever', version: '1.0.0' }),
+      );
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+
+      await expect(
+        manager.installExtension(
+          { source: sourceDir, type: 'local', originSource: 'QwenCode' },
+          undefined,
+          undefined,
+          path.join(tempHomeDir, 'does-not-exist'),
+          undefined,
+          ExtensionScope.Project,
+        ),
+      ).rejects.toThrow(/not an accessible directory/);
+    });
+
+    it('uninstalls a project-scoped extension from the project directory', async () => {
+      createExtension({
+        extensionsDir: projectExtensionsDir,
+        name: 'proj-ext',
+        version: '1.0.0',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+      expect(
+        manager.getLoadedExtensions().find((e) => e.name === 'proj-ext'),
+      ).toBeDefined();
+
+      await manager.uninstallExtension('proj-ext', false);
+
+      expect(fs.existsSync(path.join(projectExtensionsDir, 'proj-ext'))).toBe(
+        false,
+      );
+      expect(
+        manager.getLoadedExtensions().find((e) => e.name === 'proj-ext'),
+      ).toBeUndefined();
+    });
+
+    it('throws (and leaves state intact) when uninstalling at a scope where the extension is not installed', async () => {
+      // Only a user-scoped extension exists.
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'user-only',
+        version: '1.0.0',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+
+      await expect(
+        manager.uninstallExtension(
+          'user-only',
+          false,
+          undefined,
+          ExtensionScope.Project,
+        ),
+      ).rejects.toThrow(/not found/i);
+
+      // The user-scoped extension must be untouched: still on disk, still
+      // loaded, and still enabled.
+      expect(fs.existsSync(path.join(userExtensionsDir, 'user-only'))).toBe(
+        true,
+      );
+      expect(
+        manager.getLoadedExtensions().find((e) => e.name === 'user-only'),
+      ).toBeDefined();
+      expect(manager.isEnabled('user-only', tempWorkspaceDir)).toBe(true);
+    });
+
+    it('does not clobber a surviving same-named extension when removing a shadowed copy', async () => {
+      // Same name at both scopes: user shadows project (only user is loaded).
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'shared',
+        version: '1.0.0',
+      });
+      createExtension({
+        extensionsDir: projectExtensionsDir,
+        name: 'shared',
+        version: '2.0.0',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+      // Record an enablement override (shared, name-keyed config).
+      await manager.disableExtension(
+        'shared',
+        SettingScope.User,
+        tempWorkspaceDir,
+      );
+      expect(manager.isEnabled('shared', tempHomeDir)).toBe(false);
+
+      // Remove the shadowed project copy.
+      await manager.uninstallExtension(
+        'shared',
+        false,
+        undefined,
+        ExtensionScope.Project,
+      );
+
+      // Project copy is gone; the user copy survives on disk, in the cache, and
+      // keeps its (name-keyed) enablement override.
+      expect(fs.existsSync(path.join(projectExtensionsDir, 'shared'))).toBe(
+        false,
+      );
+      expect(fs.existsSync(path.join(userExtensionsDir, 'shared'))).toBe(true);
+      const surviving = manager
+        .getLoadedExtensions()
+        .find((e) => e.name === 'shared');
+      expect(surviving?.scope).toBe(ExtensionScope.User);
+      expect(manager.isEnabled('shared', tempHomeDir)).toBe(false);
+    });
+
+    it('loads a project extension by explicit name only when trusted', async () => {
+      createExtension({
+        extensionsDir: projectExtensionsDir,
+        name: 'named-proj',
+        version: '1.0.0',
+      });
+
+      const trusted = createExtensionManager({ isWorkspaceTrusted: true });
+      await trusted.refreshCache({ names: ['named-proj'] });
+      const loaded = trusted
+        .getLoadedExtensions()
+        .find((e) => e.name === 'named-proj');
+      expect(loaded?.scope).toBe(ExtensionScope.Project);
+
+      const untrusted = createExtensionManager({ isWorkspaceTrusted: false });
+      await untrusted.refreshCache({ names: ['named-proj'] });
+      expect(
+        untrusted.getLoadedExtensions().find((e) => e.name === 'named-proj'),
+      ).toBeUndefined();
+    });
+
+    it('promotes the surviving project copy into the cache when the shadowing user copy is uninstalled', async () => {
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'shared',
+        version: '1.0.0',
+      });
+      createExtension({
+        extensionsDir: projectExtensionsDir,
+        name: 'shared',
+        version: '2.0.0',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+      // User copy shadows the project copy.
+      expect(
+        manager.getLoadedExtensions().find((e) => e.name === 'shared')?.scope,
+      ).toBe(ExtensionScope.User);
+
+      await manager.uninstallExtension(
+        'shared',
+        false,
+        undefined,
+        ExtensionScope.User,
+      );
+
+      // The project copy is now un-shadowed and active without a refresh.
+      expect(fs.existsSync(path.join(userExtensionsDir, 'shared'))).toBe(false);
+      const active = manager
+        .getLoadedExtensions()
+        .find((e) => e.name === 'shared');
+      expect(active?.scope).toBe(ExtensionScope.Project);
+      expect(active?.version).toBe('2.0.0');
+    });
+
+    it('completes uninstall even if the other scope dir has a dangling symlink', async () => {
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'solo',
+        version: '1.0.0',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+
+      // A dangling symlink in the project extensions dir must not abort the
+      // post-delete survivor scan.
+      fs.symlinkSync(
+        path.join(tempHomeDir, 'does-not-exist-target'),
+        path.join(projectExtensionsDir, 'broken-link'),
+      );
+
+      await expect(
+        manager.uninstallExtension(
+          'solo',
+          false,
+          undefined,
+          ExtensionScope.User,
+        ),
+      ).resolves.toBeUndefined();
+
+      expect(fs.existsSync(path.join(userExtensionsDir, 'solo'))).toBe(false);
+      expect(
+        manager.getLoadedExtensions().find((e) => e.name === 'solo'),
+      ).toBeUndefined();
+    });
+
+    it('allows installing a project copy when a user copy of the same name is loaded, without displacing it', async () => {
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'shared',
+        version: '1.0.0',
+      });
+      const sourceDir = path.join(tempHomeDir, 'shared-src');
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(sourceDir, EXTENSIONS_CONFIG_FILENAME),
+        JSON.stringify({ name: 'shared', version: '2.0.0' }),
+      );
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+
+      // Installing a project copy must not be blocked by the user copy.
+      await expect(
+        manager.installExtension(
+          { source: sourceDir, type: 'local', originSource: 'QwenCode' },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          ExtensionScope.Project,
+        ),
+      ).resolves.toBeDefined();
+
+      // Project copy is on disk, but the user copy still wins in the cache.
+      expect(
+        fs.existsSync(
+          path.join(projectExtensionsDir, 'shared', EXTENSIONS_CONFIG_FILENAME),
+        ),
+      ).toBe(true);
+      const active = manager
+        .getLoadedExtensions()
+        .find((e) => e.name === 'shared');
+      expect(active?.scope).toBe(ExtensionScope.User);
+      expect(active?.version).toBe('1.0.0');
+    });
+
+    it('removes only the target scope enablement override on uninstall', async () => {
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'dual',
+        version: '1.0.0',
+      });
+      createExtension({
+        extensionsDir: projectExtensionsDir,
+        name: 'dual',
+        version: '2.0.0',
+      });
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+      // Disable at workspace scope -> override anchored at the project dir.
+      await manager.disableExtension(
+        'dual',
+        SettingScope.Workspace,
+        tempWorkspaceDir,
+      );
+      expect(manager.isEnabled('dual', tempWorkspaceDir)).toBe(false);
+
+      // Uninstalling the project copy should drop the workspace-anchored
+      // override (and leave the user copy enabled).
+      await manager.uninstallExtension(
+        'dual',
+        false,
+        undefined,
+        ExtensionScope.Project,
+      );
+
+      expect(fs.existsSync(path.join(userExtensionsDir, 'dual'))).toBe(true);
+      expect(manager.isEnabled('dual', tempWorkspaceDir)).toBe(true);
+    });
+
+    it('rejects installing an extension whose name escapes the extensions directory', async () => {
+      const sourceDir = path.join(tempHomeDir, 'evil-src');
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(sourceDir, EXTENSIONS_CONFIG_FILENAME),
+        JSON.stringify({ name: '..', version: '1.0.0' }),
+      );
+
+      const manager = createExtensionManager({ isWorkspaceTrusted: true });
+      await manager.refreshCache();
+
+      await expect(
+        manager.installExtension(
+          { source: sourceDir, type: 'local', originSource: 'QwenCode' },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          ExtensionScope.Project,
+        ),
+      ).rejects.toThrow();
+    });
+  });
+
   describe('enableExtension / disableExtension', () => {
     it('should disable an extension at the user scope', async () => {
       createExtension({
@@ -900,6 +1320,15 @@ describe('extension tests', () => {
 
       it('should reject empty names', () => {
         expect(() => validateName('')).toThrow('Invalid extension name');
+      });
+
+      it('should reject dot-only names that could traverse directories', () => {
+        expect(() => validateName('.')).toThrow('cannot consist only of dots');
+        expect(() => validateName('..')).toThrow('cannot consist only of dots');
+        expect(() => validateName('...')).toThrow('cannot consist only of dots');
+        // A dot as part of a larger name is still allowed.
+        expect(() => validateName('.hidden')).not.toThrow();
+        expect(() => validateName('a..b')).not.toThrow();
       });
     });
 

@@ -5,8 +5,16 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { getExtensionManager, extensionToOutputString } from './utils.js';
-import type { Extension, ExtensionManager } from '@qwen-code/qwen-code-core';
+import {
+  getExtensionManager,
+  extensionToOutputString,
+  parseExtensionScope,
+} from './utils.js';
+import {
+  ExtensionScope,
+  type Extension,
+  type ExtensionManager,
+} from '@qwen-code/qwen-code-core';
 
 const mockRefreshCache = vi.fn();
 const mockExtensionManagerInstance = {
@@ -83,6 +91,7 @@ describe('extensionToOutputString', () => {
     name: 'test-extension',
     version: '1.0.0',
     isActive: true,
+    scope: ExtensionScope.User,
     path: '/path/to/extension',
     contextFiles: [],
     config: { name: 'test-extension', version: '1.0.0' },
@@ -206,7 +215,7 @@ describe('extensionToOutputString', () => {
     const extension = createMockExtension({
       installMetadata: {
         type: 'git',
-        source: 'https://user:token@example.com/owner/repo.git',
+        source: 'https://alice:p4ssw0rd@example.com/owner/repo.git',
       },
     });
 
@@ -220,7 +229,34 @@ describe('extensionToOutputString', () => {
     expect(result).toContain(
       'https://***REDACTED***@example.com/owner/repo.git',
     );
-    expect(result).not.toContain('user');
-    expect(result).not.toContain('token');
+    expect(result).not.toContain('alice');
+    expect(result).not.toContain('p4ssw0rd');
+  });
+
+  it('includes the extension scope in the output', () => {
+    const userExt = createMockExtension({ scope: ExtensionScope.User });
+    expect(
+      extensionToOutputString(userExt, mockExtensionManager, '/workspace'),
+    ).toContain('Scope: user');
+
+    const projExt = createMockExtension({ scope: ExtensionScope.Project });
+    expect(
+      extensionToOutputString(projExt, mockExtensionManager, '/workspace'),
+    ).toContain('Scope: project');
+  });
+});
+
+describe('parseExtensionScope', () => {
+  it('maps "project" (any case) to the Project scope', () => {
+    expect(parseExtensionScope('project')).toBe(ExtensionScope.Project);
+    expect(parseExtensionScope('Project')).toBe(ExtensionScope.Project);
+    expect(parseExtensionScope('PROJECT')).toBe(ExtensionScope.Project);
+  });
+
+  it('defaults everything else to the User scope', () => {
+    expect(parseExtensionScope('user')).toBe(ExtensionScope.User);
+    expect(parseExtensionScope(undefined)).toBe(ExtensionScope.User);
+    expect(parseExtensionScope('')).toBe(ExtensionScope.User);
+    expect(parseExtensionScope('bogus')).toBe(ExtensionScope.User);
   });
 });
