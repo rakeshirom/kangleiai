@@ -6056,11 +6056,14 @@ describe('GeminiChat', async () => {
         { role: 'user', parts: [{ text: 'orphaned message' }] },
       ]);
 
-      chat.stripOrphanedUserEntriesFromHistory();
+      const strippedEntries = chat.stripOrphanedUserEntriesFromHistory();
 
       expect(chat.getHistory()).toEqual([
         { role: 'user', parts: [{ text: 'first message' }] },
         { role: 'model', parts: [{ text: 'first response' }] },
+      ]);
+      expect(strippedEntries).toEqual([
+        { role: 'user', parts: [{ text: 'orphaned message' }] },
       ]);
     });
 
@@ -6085,7 +6088,7 @@ describe('GeminiChat', async () => {
         },
       ]);
 
-      chat.stripOrphanedUserEntriesFromHistory();
+      const strippedEntries = chat.stripOrphanedUserEntriesFromHistory();
 
       expect(chat.getHistory()).toEqual([
         { role: 'user', parts: [{ text: 'query' }] },
@@ -6093,6 +6096,38 @@ describe('GeminiChat', async () => {
           role: 'model',
           parts: [{ functionCall: { name: 'tool', args: {} } }],
         },
+      ]);
+      expect(strippedEntries).toEqual([
+        { role: 'user', parts: [{ text: 'IDE context' }] },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'tool',
+                response: { result: 'ok' },
+              },
+            },
+          ],
+        },
+      ]);
+    });
+
+    it('limits how many trailing user entries are popped', () => {
+      chat.setHistory([
+        { role: 'model', parts: [{ text: 'previous response' }] },
+        { role: 'user', parts: [{ text: 'old orphan' }] },
+        { role: 'user', parts: [{ text: 'new orphan' }] },
+      ]);
+
+      const strippedEntries = chat.stripOrphanedUserEntriesFromHistory(1);
+
+      expect(chat.getHistory()).toEqual([
+        { role: 'model', parts: [{ text: 'previous response' }] },
+        { role: 'user', parts: [{ text: 'old orphan' }] },
+      ]);
+      expect(strippedEntries).toEqual([
+        { role: 'user', parts: [{ text: 'new orphan' }] },
       ]);
     });
 
