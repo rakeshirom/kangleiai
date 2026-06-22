@@ -12,23 +12,22 @@ import {
   useMemo,
   useLayoutEffect,
 } from 'react';
-import type {
-  Config,
-  EditorType,
-  GeminiClient,
-  Logger,
-  RetryInfo,
-  ServerGeminiChatCompressedEvent,
-  ServerGeminiContentEvent as ContentEvent,
-  ServerGeminiFinishedEvent,
-  ServerGeminiStreamEvent as GeminiEvent,
-  ThoughtSummary,
-  ToolCallRequestInfo,
-  GeminiErrorEventValue,
-  StopFailureErrorType,
-  ActiveGoal,
-} from '@qwen-code/qwen-code-core';
 import {
+  type Config,
+  type EditorType,
+  type GeminiClient,
+  type Logger,
+  type RetryInfo,
+  type ServerGeminiChatCompressedEvent,
+  type ServerGeminiContentEvent as ContentEvent,
+  type ServerGeminiFinishedEvent,
+  type ServerGeminiStreamEvent as GeminiEvent,
+  type ThoughtSummary,
+  type ToolCallRequestInfo,
+  type GeminiErrorEventValue,
+  type StopFailureErrorType,
+  type ActiveGoal,
+  type VisionBridgeResult,
   GeminiEventType as ServerGeminiEventType,
   SendMessageType,
   createDebugLogger,
@@ -51,11 +50,17 @@ import {
   ApiCancelEvent,
   isSupportedImageMimeType,
   getUnsupportedImageFormatWarning,
+  runVisionBridge,
+  shouldRunVisionBridge,
+  hasImageParts,
+  splitImageParts,
+  VISION_BRIDGE_MAX_IMAGES,
   generateToolUseSummary,
   getActiveGoal,
   activeGoalEquals,
   setActiveGoal,
   clearActiveGoal,
+  formatOmittedReasons,
   createDuplicateProviderToolCallResponse,
 } from '@qwen-code/qwen-code-core';
 import { type Part, type PartListUnion, FinishReason } from '@google/genai';
@@ -104,11 +109,81 @@ const debugLogger = createDebugLogger('GEMINI_STREAM');
 const MID_TURN_AT_COMMAND_RESOLVE_TIMEOUT_MS = 10_000;
 const MID_TURN_AT_COMMAND_RESOLVE_TIMEOUT_MESSAGE =
   'Mid-turn @ command resolution timed out';
+const VISION_BRIDGE_TRANSCRIPT_NOTICE_LIMIT = 2048;
+const NOTICE_CONTROL_CHARS = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 
 interface PendingDuplicateToolResponses {
   executableCallIds: Set<string>;
   promptId: string | undefined;
   responseParts: Part[];
+}
+
+function formatVisionBridgeNoticeLabel(label: string): string {
+  return (
+    label
+      .replace(/\r\n?|[\u2028\u2029]/g, ' ')
+      .replace(NOTICE_CONTROL_CHARS, '')
+      .replace(/\s+/g, ' ')
+      .trim() || 'vision model'
+  );
+}
+
+function truncateVisionBridgeTranscript(transcript: string): string {
+  if (transcript.length <= VISION_BRIDGE_TRANSCRIPT_NOTICE_LIMIT) {
+    return transcript;
+  }
+  return `${transcript
+    .slice(0, VISION_BRIDGE_TRANSCRIPT_NOTICE_LIMIT)
+    .trimEnd()}\n[Transcript truncated]`;
+}
+
+function stripVisionBridgeImages(parts: PartListUnion): Part[] {
+  return splitImageParts(parts).nonImageParts;
+}
+
+/**
+ * Build the user-facing notice shown when the vision bridge runs. On success it
+ * states which model was used, how many images were converted (and omitted),
+ * notes the data egress, and includes the generated transcription so the user
+ * can catch misreads. On failure it surfaces the reason.
+ *
+ * @param result The structured result returned by the vision bridge.
+ * @returns A multi-line notice string for the message history.
+ */
+function formatVisionBridgeNotice(result: VisionBridgeResult): string {
+  const modelName = formatVisionBridgeNoticeLabel(
+    result.modelId ?? 'vision model',
+  );
+  const target = result.modelEndpoint
+    ? `${modelName} (${formatVisionBridgeNoticeLabel(result.modelEndpoint)})`
+    : modelName;
+  if (result.status === 'failed') {
+    const egress = result.egressOccurred
+      ? ` Your image and prompt/context were sent to ${target}.`
+      : '';
+    const reason = result.egressOccurred
+      ? 'the vision model request failed'
+      : 'the vision bridge could not run';
+    return `⚠ Vision bridge (${modelName}) failed: ${reason}.${egress} The image was not interpreted.`;
+  }
+  if (result.status === 'skipped') {
+    const egress = result.egressOccurred
+      ? ` Your image and prompt/context were sent to ${target}.`
+      : '';
+    return `🔎 Vision bridge cancelled.${egress}`;
+  }
+  const omittedReasons = formatOmittedReasons(
+    result.omittedInvalidCount,
+    result.omittedCappedCount,
+  );
+  const omitted = omittedReasons ? ` (${omittedReasons})` : '';
+  // The egress disclosure is always shown. Name the endpoint too - cross-provider
+  // auto-select can route to a different
+  // host than the primary model.
+  const header = `🔎 Converted ${result.convertedCount} image(s)${omitted} to text via ${target}. Your image and prompt/context were sent to that model.`;
+  return result.transcript
+    ? `${header}\n${truncateVisionBridgeTranscript(result.transcript)}`
+    : header;
 }
 
 /**
@@ -791,6 +866,88 @@ export const useGeminiStream = (
     getPromptCount,
   ]);
 
+  const applyVisionBridgeIfNeeded = useCallback(
+    async (
+      parts: PartListUnion | null,
+      timestamp: number,
+      signal: AbortSignal,
+      maxImages = VISION_BRIDGE_MAX_IMAGES,
+    ): Promise<{
+      parts: PartListUnion | null;
+      shouldProceed: boolean;
+      convertedCount: number;
+    }> => {
+      if (
+        parts === null ||
+        !hasImageParts(parts) ||
+        !shouldRunVisionBridge(config)
+      ) {
+        return { parts, shouldProceed: true, convertedCount: 0 };
+      }
+
+      debugLogger.debug('vision bridge: gate matched, running conversion');
+      const bridgeResult = await runVisionBridge({
+        config,
+        parts,
+        signal,
+        maxImages,
+      });
+      debugLogger.debug(
+        `vision bridge: status=${bridgeResult.status} applied=${bridgeResult.applied} model=${bridgeResult.modelId ?? '(none)'}`,
+      );
+      // Always surface one notice: egress disclosure on success, reason on
+      // failure, and egress disclosure after cancellation if data was sent.
+      if (bridgeResult.status !== 'skipped' || bridgeResult.egressOccurred) {
+        addItem(
+          {
+            type:
+              bridgeResult.status === 'failed'
+                ? MessageType.ERROR
+                : MessageType.INFO,
+            text: formatVisionBridgeNotice(bridgeResult),
+          },
+          timestamp,
+        );
+      }
+      if (signal.aborted) {
+        return {
+          parts: null,
+          shouldProceed: false,
+          convertedCount: bridgeResult.convertedCount,
+        };
+      }
+      if (bridgeResult.applied && bridgeResult.parts != null) {
+        return {
+          parts: bridgeResult.parts,
+          shouldProceed: true,
+          convertedCount: bridgeResult.convertedCount,
+        };
+      }
+      if (bridgeResult.status === 'failed') {
+        // Defensive fallback for legacy/invalid failed results without
+        // transformed text. Current failures include a no-image note.
+        const fallbackParts = stripVisionBridgeImages(parts);
+        return fallbackParts.length > 0
+          ? {
+              parts: fallbackParts,
+              shouldProceed: true,
+              convertedCount: bridgeResult.convertedCount,
+            }
+          : {
+              parts: null,
+              shouldProceed: false,
+              convertedCount: bridgeResult.convertedCount,
+            };
+      }
+      return {
+        parts,
+        shouldProceed: true,
+        convertedCount: bridgeResult.convertedCount,
+      };
+    },
+    [addItem, config],
+  );
+
   const prepareQueryForGemini = useCallback(
     async (
       query: PartListUnion,
@@ -937,6 +1094,16 @@ export const useGeminiStream = (
           }
           localQueryToSendToGemini = atCommandResult.processedQuery;
         }
+
+        const bridgeResult = await applyVisionBridgeIfNeeded(
+          localQueryToSendToGemini,
+          userMessageTimestamp,
+          abortSignal,
+        );
+        if (!bridgeResult.shouldProceed) {
+          return { queryToSend: null, shouldProceed: false };
+        }
+        localQueryToSendToGemini = bridgeResult.parts;
       } else {
         // It's a function response (PartListUnion that isn't a string)
         localQueryToSendToGemini = query;
@@ -959,6 +1126,7 @@ export const useGeminiStream = (
       logger,
       shellModeActive,
       scheduleToolCalls,
+      applyVisionBridgeIfNeeded,
     ],
   );
 
@@ -2697,6 +2865,7 @@ export const useGeminiStream = (
         if (shouldTrackMidTurnAbort) {
           auxiliaryAbortRefsRef.current.add(midTurnAbort);
         }
+        let remainingBridgeImages = VISION_BRIDGE_MAX_IMAGES;
         try {
           for (let index = 0; index < drained.length; index += 1) {
             if (midTurnAbort.signal.aborted) {
@@ -2742,7 +2911,7 @@ export const useGeminiStream = (
                   );
                 }
                 if (atCommandResult.recording) {
-                  config.getChatRecordingService()?.recordAtCommand?.({
+                  config.getChatRecordingService?.()?.recordAtCommand?.({
                     filesRead: atCommandResult.recording.filesRead,
                     status: atCommandResult.recording.status,
                     ...(atCommandResult.recording.message
@@ -2777,6 +2946,24 @@ export const useGeminiStream = (
               }
             }
 
+            const bridgeResult = await applyVisionBridgeIfNeeded(
+              resolvedMidTurnQuery,
+              midTurnTimestamp + index,
+              midTurnAbort.signal,
+              remainingBridgeImages,
+            );
+            remainingBridgeImages = Math.max(
+              0,
+              remainingBridgeImages - bridgeResult.convertedCount,
+            );
+            if (!bridgeResult.shouldProceed) {
+              if (midTurnAbort.signal.aborted) {
+                break;
+              }
+              continue;
+            }
+            resolvedMidTurnQuery = bridgeResult.parts ?? resolvedMidTurnQuery;
+
             const midTurnUserMessageParts = prefixMidTurnUserMessageParts(
               resolvedMidTurnQuery,
               msg,
@@ -2795,7 +2982,7 @@ export const useGeminiStream = (
             }
             responsesToSend.push(...midTurnUserMessageParts);
             config
-              .getChatRecordingService()
+              .getChatRecordingService?.()
               ?.recordMidTurnUserMessage(midTurnUserMessageParts, msg);
             addItem({ type: MessageType.NOTIFICATION, text: msg }, Date.now());
           }
@@ -2827,6 +3014,7 @@ export const useGeminiStream = (
       addItem,
       dualOutput,
       onDebugMessage,
+      applyVisionBridgeIfNeeded,
     ],
   );
 

@@ -18,10 +18,14 @@ import { ProxyAgent, setGlobalDispatcher } from 'undici';
 import type {
   ContentGenerator,
   ContentGeneratorConfig,
+  InputModalities,
 } from '../core/contentGenerator.js';
+import { detectDefaultModalities } from '../core/modalityDefaults.js';
 import type { ContentGeneratorConfigSources } from '../core/contentGenerator.js';
 import type { MCPOAuthConfig } from '../mcp/oauth-provider.js';
 import type { ShellExecutionConfig } from '../services/shellExecutionService.js';
+import type { VisionBridgeModelSelection } from '../services/visionBridge/vision-bridge-service.js';
+import { selectVisionBridgeModel } from '../services/visionBridge/vision-bridge-service.js';
 import type { AnyToolInvocation } from '../tools/tools.js';
 import type { ArenaManager } from '../agents/arena/ArenaManager.js';
 import { ArenaAgentClient } from '../agents/arena/ArenaAgentClient.js';
@@ -2560,6 +2564,32 @@ export class Config {
   }
 
   /**
+   * Resolve the effective input modalities of the current primary model.
+   *
+   * Prefers explicitly configured modalities (e.g. from `modelProviders`) and
+   * falls back to name-based detection when the model name is known. Used to
+   * decide whether the vision bridge should run.
+   *
+   * @returns The resolved input modalities. Unknown models are treated as
+   * text-only so bridge features can conservatively adapt image inputs.
+   */
+  getEffectiveInputModalities(): InputModalities {
+    const cg = this.getContentGeneratorConfig();
+    const model = cg?.model ?? this.getModel();
+    if (cg?.modalities !== undefined) {
+      const source = this.getContentGeneratorConfigSources()?.['modalities'];
+      if (
+        source?.kind === 'computed' &&
+        detectDefaultModalities(model) === undefined
+      ) {
+        return {};
+      }
+      return cg.modalities;
+    }
+    return detectDefaultModalities(model) ?? {};
+  }
+
+  /**
    * Get the human-readable display name for the currently selected model.
    * Resolves the model id to its name from the model registry.
    * Falls back to the raw model id when the model is not found.
@@ -2635,6 +2665,33 @@ export class Config {
    */
   setFastModel(model: string | undefined): void {
     this.fastModel = model || undefined;
+  }
+
+  /**
+   * Pick an image-capable model from the registered models to use as the
+   * vision bridge model. This lets the bridge work out-of-the-box for users
+   * who already have a multimodal provider configured.
+   *
+   * Selection prefers a model on the same provider as the primary model (same
+   * endpoint, then same auth type) before falling back to any image-capable
+   * model. See {@link selectVisionBridgeModel} for the full precedence.
+   *
+   * Uses all configured models (across auth types), not just the current
+   * auth type's, so a vision model registered under a different provider can
+   * still be auto-selected; `runSideQuery` resolves its credentials.
+   *
+   * @returns A registered image-capable model selection, or `undefined`.
+   */
+  getDefaultVisionBridgeModel(): VisionBridgeModelSelection | undefined {
+    const contentGeneratorConfig = this.getContentGeneratorConfig();
+    return selectVisionBridgeModel(
+      this.getModel(),
+      this.getAllConfiguredModels(),
+      {
+        authType: contentGeneratorConfig?.authType,
+        baseUrl: contentGeneratorConfig?.baseUrl,
+      },
+    );
   }
 
   /**
