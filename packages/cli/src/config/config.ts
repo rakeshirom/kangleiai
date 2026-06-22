@@ -30,6 +30,7 @@ import {
   createDebugLogger,
   NativeLspService,
   isBareMode,
+  isSafeModeEnv,
   isToolEnabled,
   SchemaValidator,
   type ConfigParameters,
@@ -145,6 +146,7 @@ export interface CliArgs {
   appendSystemPrompt: string | undefined;
   yolo: boolean | undefined;
   bare: boolean | undefined;
+  safeMode?: boolean | undefined;
   approvalMode: string | undefined;
   telemetry: boolean | undefined;
   telemetryTarget: string | undefined;
@@ -611,6 +613,11 @@ export async function parseArguments(): Promise<CliArgs> {
       description:
         'Minimal mode: skip implicit startup auto-discovery and only honor explicitly provided CLI inputs.',
       default: false,
+    })
+    .option('safe-mode', {
+      type: 'boolean',
+      description:
+        'Disable all customizations (context files, hooks, extensions, skills, MCP servers) for troubleshooting.',
     })
     .option('proxy', {
       type: 'string',
@@ -1396,6 +1403,7 @@ export async function loadCliConfig(
 ): Promise<Config> {
   const debugMode = isDebugMode(argv);
   const bareMode = isBareMode(argv.bare);
+  const safeMode = argv.safeMode !== undefined ? argv.safeMode : isSafeModeEnv();
 
   // Set runtime output directory from settings (env var QWEN_RUNTIME_DIR
   // is auto-detected inside getRuntimeBaseDir() at each call site).
@@ -1430,7 +1438,7 @@ export async function loadCliConfig(
   );
 
   let outputLanguageFilePath: string | undefined;
-  if (!bareMode) {
+  if (!bareMode && !safeMode) {
     if (fs.existsSync(projectOutputLanguagePath)) {
       outputLanguageFilePath = projectOutputLanguagePath;
     } else if (fs.existsSync(globalOutputLanguagePath)) {
@@ -1441,7 +1449,7 @@ export async function loadCliConfig(
   const fileService = new FileDiscoveryService(cwd);
 
   const includeDirectories = (
-    bareMode ? [] : (settings.context?.includeDirectories ?? [])
+    bareMode || safeMode ? [] : (settings.context?.includeDirectories ?? [])
   )
     .map(resolvePath)
     .concat((argv.includeDirectories || []).map(resolvePath));
@@ -1473,7 +1481,7 @@ export async function loadCliConfig(
     approvalMode = parseApprovalModeValue(argv.approvalMode);
   } else if (argv.yolo) {
     approvalMode = ApprovalMode.YOLO;
-  } else if (!bareMode && settings.tools?.approvalMode) {
+  } else if (!bareMode && !safeMode && settings.tools?.approvalMode) {
     approvalMode = parseApprovalModeValue(settings.tools.approvalMode);
   } else {
     approvalMode = ApprovalMode.DEFAULT;
@@ -1550,20 +1558,25 @@ export async function loadCliConfig(
   // mergedAllow — they have whitelist semantics (only listed tools are registered),
   // not auto-approve semantics. They are passed via the `coreTools` Config param
   // and handled by PermissionManager.coreToolsAllowList.
+  if (safeMode && argv.coreTools && argv.coreTools.length > 0) {
+    writeStderrLine(
+      '⚠ Safe mode: --core-tools flag is ignored (settings-sourced core tools are also disabled).\n',
+    );
+  }
   const resolvedCoreTools: string[] = [
-    ...(bareMode ? [] : (argv.coreTools ?? [])),
-    ...(bareMode ? [] : (settings.tools?.core ?? [])),
+    ...(bareMode || safeMode ? [] : (argv.coreTools ?? [])),
+    ...(bareMode || safeMode ? [] : (settings.tools?.core ?? [])),
   ];
   const mergedAllow: string[] = [
-    ...(bareMode ? [] : (settings.permissions?.allow ?? [])),
-    ...(bareMode ? [] : (settings.tools?.allowed ?? [])),
+    ...(bareMode || safeMode ? [] : (settings.permissions?.allow ?? [])),
+    ...(bareMode || safeMode ? [] : (settings.tools?.allowed ?? [])),
   ];
   const mergedAsk: string[] = [
-    ...(bareMode ? [] : (settings.permissions?.ask ?? [])),
+    ...(bareMode || safeMode ? [] : (settings.permissions?.ask ?? [])),
   ];
   const mergedDeny: string[] = [
-    ...(bareMode ? [] : (settings.permissions?.deny ?? [])),
-    ...(bareMode ? [] : (settings.tools?.exclude ?? [])),
+    ...(bareMode || safeMode ? [] : (settings.permissions?.deny ?? [])),
+    ...(bareMode || safeMode ? [] : (settings.tools?.exclude ?? [])),
   ];
 
   // argv.allowedTools adds allow rules (auto-approve).
@@ -1591,7 +1604,10 @@ export async function loadCliConfig(
       disabledSlashCommands.push(trimmed);
     }
   };
-  for (const name of settings.slashCommands?.disabled ?? []) addDisabled(name);
+  if (!bareMode && !safeMode) {
+    for (const name of settings.slashCommands?.disabled ?? [])
+      addDisabled(name);
+  }
   for (const name of argv.disabledSlashCommands ?? []) addDisabled(name);
   for (const name of (process.env['QWEN_DISABLED_SLASH_COMMANDS'] ?? '').split(
     ',',
@@ -1602,7 +1618,10 @@ export async function loadCliConfig(
   // Resolve the per-workspace tool denylist. De-duplicate while preserving
   // original casing; shared helper since the MCP restart refresh path
   // must agree byte-for-byte with this.
-  const disabledTools = normalizeDisabledToolList(settings.tools?.disabled);
+  const disabledTools =
+    bareMode || safeMode
+      ? []
+      : normalizeDisabledToolList(settings.tools?.disabled);
 
   // Helper: check if a tool is explicitly covered by an allow rule OR by the
   // coreTools whitelist. Uses alias matching for coreTools (via isToolEnabled)
@@ -1730,7 +1749,7 @@ export async function loadCliConfig(
   }
 
   const sandboxConfig = await loadSandboxConfig(
-    bareMode ? ({} as Settings) : settings,
+    bareMode || safeMode ? ({} as Settings) : settings,
     argv,
   );
   const screenReader =
@@ -1820,12 +1839,14 @@ export async function loadCliConfig(
     sessionMcpServers || cliMcpServers
       ? { ...sessionMcpServers, ...(cliMcpServers ?? {}) }
       : undefined;
-  const mcpServers = bareMode
-    ? {}
-    : assembleMcpServers(settings.mcpServers, cwd, topTierMcpServers);
-  const pendingMcpServers = bareMode
-    ? undefined
-    : getPendingGatedMcpServers(mcpServers, cwd);
+  const mcpServers =
+    bareMode || safeMode
+      ? {}
+      : assembleMcpServers(settings.mcpServers, cwd, topTierMcpServers);
+  const pendingMcpServers =
+    bareMode || safeMode
+      ? undefined
+      : getPendingGatedMcpServers(mcpServers, cwd);
 
   const configParams: ConfigParameters = {
     sessionId,
@@ -1834,32 +1855,37 @@ export async function loadCliConfig(
     sandbox: sandboxConfig,
     targetDir: cwd,
     includeDirectories,
-    loadMemoryFromIncludeDirectories: bareMode
-      ? includeDirectories.length > 0
-      : (settings.context?.loadFromIncludeDirectories ?? false),
+    loadMemoryFromIncludeDirectories:
+      bareMode || safeMode
+        ? includeDirectories.length > 0
+        : (settings.context?.loadFromIncludeDirectories ?? false),
     importFormat: settings.context?.importFormat || 'tree',
     debugMode,
     question,
     systemPrompt: argv.systemPrompt,
     appendSystemPrompt: argv.appendSystemPrompt,
     // Legacy fields – kept for backward compatibility with getCoreTools() etc.
-    coreTools: bareMode
-      ? undefined
-      : argv.coreTools || settings.tools?.core || undefined,
-    allowedTools: bareMode
-      ? argv.allowedTools || undefined
-      : argv.allowedTools || settings.tools?.allowed || undefined,
+    coreTools:
+      bareMode || safeMode
+        ? undefined
+        : argv.coreTools || settings.tools?.core || undefined,
+    allowedTools:
+      bareMode || safeMode
+        ? argv.allowedTools || undefined
+        : argv.allowedTools || settings.tools?.allowed || undefined,
     excludeTools: mergedDeny,
     disabledSlashCommands:
       disabledSlashCommands.length > 0 ? disabledSlashCommands : undefined,
-    disabledSkillNamesProvider,
+    disabledSkillNamesProvider:
+      bareMode || safeMode ? undefined : disabledSkillNamesProvider,
     disabledTools: disabledTools.length > 0 ? disabledTools : undefined,
     // New unified permissions (PermissionManager source of truth).
     permissions: {
       allow: mergedAllow.length > 0 ? mergedAllow : undefined,
       ask: mergedAsk.length > 0 ? mergedAsk : undefined,
       deny: mergedDeny.length > 0 ? mergedDeny : undefined,
-      autoMode: settings.permissions?.autoMode,
+      autoMode:
+        bareMode || safeMode ? undefined : settings.permissions?.autoMode,
     },
     // Permission rule persistence callback (writes to settings files).
     onPersistPermissionRule: async (scope, ruleType, rule) => {
@@ -1875,11 +1901,12 @@ export async function loadCliConfig(
         currentSettings.setValue(settingScope, key, [...currentRules, rule]);
       }
     },
-    toolDiscoveryCommand: bareMode
-      ? undefined
-      : settings.tools?.discoveryCommand,
-    toolCallCommand: bareMode ? undefined : settings.tools?.callCommand,
-    mcpServerCommand: bareMode ? undefined : settings.mcp?.serverCommand,
+    toolDiscoveryCommand:
+      bareMode || safeMode ? undefined : settings.tools?.discoveryCommand,
+    toolCallCommand:
+      bareMode || safeMode ? undefined : settings.tools?.callCommand,
+    mcpServerCommand:
+      bareMode || safeMode ? undefined : settings.mcp?.serverCommand,
     mcpServers,
     pendingMcpServers,
     allowedMcpServers: allowedMcpServers
@@ -1956,9 +1983,11 @@ export async function loadCliConfig(
     generationConfig: resolvedCliConfig.generationConfig,
     warnings: resolvedCliConfig.warnings,
     bareMode,
-    allowedHttpHookUrls: bareMode
-      ? []
-      : (settings.security?.allowedHttpHookUrls ?? []),
+    safeMode,
+    allowedHttpHookUrls:
+      bareMode || safeMode
+        ? []
+        : (settings.security?.allowedHttpHookUrls ?? []),
     cliVersion: await getCliVersion(),
     ideMode,
     chatCompression: settings.model?.chatCompression,
@@ -1981,24 +2010,28 @@ export async function loadCliConfig(
     output: {
       format: outputSettingsFormat,
     },
-    enableManagedAutoMemory: bareMode
-      ? false
-      : (settings.memory?.enableManagedAutoMemory ?? true),
-    enableManagedAutoDream: bareMode
-      ? false
-      : (settings.memory?.enableManagedAutoDream ?? true),
-    enableAutoSkill: bareMode
-      ? false
-      : (settings.memory?.enableAutoSkill ?? true),
+    enableManagedAutoMemory:
+      bareMode || safeMode
+        ? false
+        : (settings.memory?.enableManagedAutoMemory ?? true),
+    enableManagedAutoDream:
+      bareMode || safeMode
+        ? false
+        : (settings.memory?.enableManagedAutoDream ?? true),
+    enableAutoSkill:
+      bareMode || safeMode ? false : (settings.memory?.enableAutoSkill ?? true),
     fastModel: settings.fastModel || undefined,
     // Use separated hooks if provided, otherwise fall back to merged hooks
-    userHooks: bareMode
-      ? undefined
-      : (hooksConfig?.userHooks ?? settings.hooks),
-    projectHooks: bareMode ? undefined : hooksConfig?.projectHooks,
-    hooks: bareMode ? undefined : settings.hooks, // Keep for backward compatibility
-    disableAllHooks: bareMode ? true : (settings.disableAllHooks ?? false),
-    stopHookBlockingCap: bareMode ? undefined : settings.stopHookBlockingCap,
+    userHooks:
+      bareMode || safeMode
+        ? undefined
+        : (hooksConfig?.userHooks ?? settings.hooks),
+    projectHooks: bareMode || safeMode ? undefined : hooksConfig?.projectHooks,
+    hooks: bareMode || safeMode ? undefined : settings.hooks,
+    disableAllHooks:
+      bareMode || safeMode ? true : (settings.disableAllHooks ?? false),
+    stopHookBlockingCap:
+      bareMode || safeMode ? undefined : settings.stopHookBlockingCap,
     channel: argv.channel,
     // CLI flag wins over settings.json. `--json-fd` is fd-only (no settings
     // equivalent — fd passing is a spawn-time concern). `--json-file` and
